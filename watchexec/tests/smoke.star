@@ -14,10 +14,9 @@
 #       This watches the stdin file descriptor for EOF, and exits Watchexec
 #       gracefully when it is closed.
 #
-# Paired with `stdin=""` below — ocx.run feeds the empty string and closes the
-# pipe, so EOF is immediate — every invocation here is bounded: watchexec
-# performs its one startup run and then exits. Measured on v2.4.3 and v2.5.1:
-# exit 0, the child ran, wall time well under a second.
+# Every invocation below closes watchexec's stdin (at once, or on unix as soon
+# as the child's token exists), so each is bounded: watchexec performs its one
+# startup run and then exits.
 #
 # ⚠ watchexec also writes its own status banners to stdout
 # (`[Running: …]`, `[Command was successful]`). Nothing below asserts on that
@@ -70,23 +69,33 @@ ocx.mkdir("watched")
 # establish, and it reds against a binary that starts but cannot fork/exec,
 # against a watcher that fails to initialise on this platform, and against a
 # truncated or wrong-flavour archive that still managed to exec.
-# ⚠ THE STARTUP RUN RACES THE STDIN-EOF SHUTDOWN, so the invocation is retried.
-# `stdin = ""` closes the pipe before watchexec has finished starting, and a
-# COLD start can process that EOF and tear the command down before the child's
-# write lands. Measured on macos-14 with the darwin/amd64 build (Rosetta), one
-# `ocx package test` per version, three back-to-back invocations each:
+# ⚠ THE STARTUP RUN RACES THE STDIN-EOF SHUTDOWN. `stdin = ""` closes the pipe
+# at once, and on EOF watchexec terminates the startup command if it is still
+# running. Whether the child's write lands first is pure timing:
 #
-#   v2.6.1  →  token empty, token empty, "OCXSMOKE-OK"
-#   v2.5.1  →  "OCXSMOKE-OK", "OCXSMOKE-OK", "OCXSMOKE-OK"
+#   v2.6.1, darwin/amd64 (Rosetta), immediate EOF  →  lost on a cold start only
+#   v2.9.1, darwin/amd64 (Rosetta), immediate EOF  →  lost 6 of 6, warm or cold
+#   v2.9.1, same runner, EOF held until the token exists  →  written 6 of 6
 #
-# i.e. the first invocations of a freshly translated binary lose the race and
-# leave token.txt EMPTY (in CI, absent — watchexec quit before the shell even
-# opened the redirect); every later invocation writes it in full. darwin/arm64
-# and every Linux leg are 3/3 on both versions — the window only opens where
-# startup is slow. Retrying the whole invocation does NOT weaken the assertion:
-# a binary that cannot spawn a child fails all five attempts and the read below
-# reds exactly as it did before.
+# (probe on macos-15, 2026-12-14; every other leg wins the race.) So on unix
+# the EOF is no longer immediate: a small `sh` loop feeds watchexec's stdin and
+# closes it only once token.txt is non-empty, or after 20 s. That removes the
+# race instead of retrying it, and weakens nothing — a binary that cannot spawn
+# its child leaves no token, the loop times out, and the read below reds.
+# `rm -f` first: the scratch root is not guaranteed fresh between legs.
+#
+# Windows keeps the direct invocation (`cmd` has no equivalent one-liner) with
+# the retry; it has not lost the race on any mirrored version.
+UNIX_RUN = (
+    "rm -f token.txt; " +
+    "i=0; while [ ! -s token.txt ] && [ $i -lt 20 ]; do sleep 1; i=$((i+1)); done | " +
+    "watchexec --stdin-quit --shell sh -w watched -- '" + WRITE_OK + "'"
+)
+
 def run_until_token():
+    if ocx.target_platform.os != ocx.os.Windows:
+        expect.ok(ocx.run("sh", "-c", UNIX_RUN, env = ENV))
+        return
     for _attempt in range(5):
         r = ocx.run(
             WATCHEXEC, "--stdin-quit", "--shell", SHELL, "-w", "watched", "--", WRITE_OK,
