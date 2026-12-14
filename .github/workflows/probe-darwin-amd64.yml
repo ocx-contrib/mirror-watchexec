@@ -24,26 +24,24 @@ jobs:
             file "$b"
             otool -l "$b" | grep -A4 -E 'LC_BUILD_VERSION|LC_VERSION_MIN' | grep -E 'cmd|minos|sdk|version'
           done
-          mkdir watched
+          work=$(mktemp -d); cd "$work"; export HOME="$work"; mkdir watched
+          bins="$GITHUB_WORKSPACE"
+          wait_tok='i=0; while [ ! -s token.txt ] && [ $i -lt 100 ]; do sleep 0.2; i=$((i+1)); done'
           attempt() { # version label stdin-producer...
             v=$1; label=$2; shift 2
-            b="$PWD/watchexec-$v-x86_64-apple-darwin/watchexec"
+            b="$bins/watchexec-$v-x86_64-apple-darwin/watchexec"
             rm -f token.txt
             s=$(date +%s)
-            "$@" | arch -x86_64 "$b" --stdin-quit --shell sh -w watched -- "$cmd" >/dev/null 2>&1
+            "$@" | arch -x86_64 "$b" --stdin-quit --shell sh -w watched -- "$cmd" >out.txt 2>err.txt
             rc=$?
             if [ -f token.txt ]; then t="token=$(wc -c < token.txt | tr -d ' ')b"; else t="token=ABSENT"; fi
-            echo "v=$v $label rc=$rc $t wall=$(( $(date +%s) - s ))s"
+            echo "v=$v $label rc=$rc $t wall=$(( $(date +%s) - s ))s err=$(tail -c 200 err.txt | tr '\n' ' ')"
           }
           # Interleaved so warm-up order cannot fake a difference.
-          for i in 1 2 3 4 5; do
+          for i in 1 2 3 4 5 6; do
             for v in 2.9.0 2.9.1; do
               attempt "$v" "eof-now#$i" printf ''
-              attempt "$v" "eof-2s#$i" sleep 2
+              attempt "$v" "eof-after-token#$i" sh -c "$wait_tok"
             done
           done
-          echo "=== verbose 2.9.1, immediate EOF"
-          rm -f token.txt
-          printf '' | arch -x86_64 "$PWD/watchexec-2.9.1-x86_64-apple-darwin/watchexec" -vvv --stdin-quit --shell sh -w watched -- "$cmd" 2>&1 | cut -c1-260 | tail -80
-          ls -l token.txt
           exit 0
