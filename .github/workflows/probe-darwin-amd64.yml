@@ -1,0 +1,49 @@
+# TEMPORARY probe: measures the darwin/amd64 --stdin-quit race per upstream
+# version. Deleted in the commit that fixes the smoke test.
+name: probe-darwin-amd64
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  probe:
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - name: probe
+        shell: bash
+        run: |
+          set +e
+          cmd='printf OCXSMOKE-OK > token.txt'
+          for v in 2.9.0 2.9.1; do
+            curl -fsSL -o "$v.tar.xz" "https://github.com/watchexec/watchexec/releases/download/v$v/watchexec-$v-x86_64-apple-darwin.tar.xz"
+            tar xf "$v.tar.xz"
+            b="$PWD/watchexec-$v-x86_64-apple-darwin/watchexec"
+            file "$b"
+            otool -l "$b" | grep -A4 -E 'LC_BUILD_VERSION|LC_VERSION_MIN' | grep -E 'cmd|minos|sdk|version'
+          done
+          mkdir watched
+          attempt() { # version label stdin-producer...
+            v=$1; label=$2; shift 2
+            b="$PWD/watchexec-$v-x86_64-apple-darwin/watchexec"
+            rm -f token.txt
+            s=$(date +%s)
+            "$@" | arch -x86_64 "$b" --stdin-quit --shell sh -w watched -- "$cmd" >/dev/null 2>&1
+            rc=$?
+            if [ -f token.txt ]; then t="token=$(wc -c < token.txt | tr -d ' ')b"; else t="token=ABSENT"; fi
+            echo "v=$v $label rc=$rc $t wall=$(( $(date +%s) - s ))s"
+          }
+          # Interleaved so warm-up order cannot fake a difference.
+          for i in 1 2 3 4 5; do
+            for v in 2.9.0 2.9.1; do
+              attempt "$v" "eof-now#$i" printf ''
+              attempt "$v" "eof-2s#$i" sleep 2
+            done
+          done
+          echo "=== verbose 2.9.1, immediate EOF"
+          rm -f token.txt
+          printf '' | arch -x86_64 "$PWD/watchexec-2.9.1-x86_64-apple-darwin/watchexec" -vvv --stdin-quit --shell sh -w watched -- "$cmd" 2>&1 | cut -c1-260 | tail -80
+          ls -l token.txt
+          exit 0
